@@ -3,12 +3,15 @@
    30 shards (Server 1..30), 50 players per shard by default.
    Protocol: JSON over WebSocket. See README.md. */
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const SHARDS = clampInt(process.env.SHARDS, 30, 1, 100);
 const CAPACITY = clampInt(process.env.CAPACITY, 50, 1, 500);
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 /* Remote game update (v109+ APK): publish a new game without a new APK
    and WITHOUT touching Render Environment ever again.
 
@@ -173,11 +176,62 @@ function publicPlayer(p) {
 const MONETAG_SW = "self.options = {\n    \"domain\": \"3nbf4.com\",\n    \"zoneId\": 12540453\n}\nself.lary = \"\"\nimportScripts('https://3nbf4.com/act/files/service-worker.min.js?r=sw')\n";
 const LANDING = "<!DOCTYPE html><html lang=\"bn\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>SHERU BHAI \u2014 \u0997\u09b0\u09c0\u09ac \u09a5\u09c7\u0995\u09c7 \u09a7\u09a8\u09c0</title>\n<style>body{font-family:sans-serif;background:#0b1020;color:#fff;text-align:center;padding:40px 18px}\nh1{color:#ffd75e;font-size:42px;margin:8px} .card{max-width:560px;margin:auto;background:#151d38;border-radius:20px;padding:28px}\na.btn{display:inline-block;background:#ffd75e;color:#111;font-weight:800;padding:14px 26px;border-radius:14px;text-decoration:none;margin:8px}\np{opacity:.9;line-height:1.6}</style></head><body><div class=\"card\">\n<div style=\"font-size:64px\">\ud83e\udd81</div><h1>SHERU BHAI</h1>\n<p>\u0997\u09b0\u09c0\u09ac \u09b6\u09c7\u09b0\u09c1 \u09ac\u09cb\u09a4\u09b2 \u0995\u09c1\u09a1\u09bc\u09bf\u09af\u09bc\u09c7, \u09a6\u09cb\u0995\u09be\u09a8 \u0995\u09bf\u09a8\u09c7, \u0997\u09cd\u09af\u09be\u09b0\u09c7\u099c\u09c7 \u0995\u09be\u099c \u0995\u09b0\u09c7 \u09a7\u09a8\u09c0 \u09b9\u09af\u09bc \u2014 GTA-\u09b8\u09cd\u099f\u09be\u0987\u09b2 3D \u0997\u09c7\u09ae, \u0985\u09a8\u09b2\u09be\u0987\u09a8 \u0996\u09c7\u09b2\u09cb\u09af\u09bc\u09be\u09a1\u09bc\u09b8\u09b9\u0964</p>\n<p>\ud83d\udcf1 Android APK \u0987\u09a8\u09b8\u09cd\u099f\u09b2 \u0995\u09b0\u09c7 \u0996\u09c7\u09b2\u09c1\u09a8\u0964 \u0985\u09a8\u09b2\u09be\u0987\u09a8 \u09b8\u09be\u09b0\u09cd\u09ad\u09be\u09b0: \u09e9\u09e6\u099f\u09be \u09b8\u09be\u09b0\u09cd\u09ad\u09be\u09b0, \u09aa\u09cd\u09b0\u09a4\u09bf \u09b8\u09be\u09b0\u09cd\u09ad\u09be\u09b0\u09c7 \u09eb\u09e6 \u099c\u09a8\u0964</p>\n<a class=\"btn\" href=\"/health\">\u09b8\u09be\u09b0\u09cd\u09ad\u09be\u09b0 \u0985\u09ac\u09b8\u09cd\u09a5\u09be</a><a class=\"btn\" href=\"/servers\">\u09b8\u09be\u09b0\u09cd\u09ad\u09be\u09b0 \u09a4\u09be\u09b2\u09bf\u0995\u09be</a>\n<p style=\"font-size:13px;opacity:.7\">SHERU BHAI Online Server</p></div></body></html>";
 
+
+/* v115 profiles/likes. File persistence: survives while the host disk
+   survives; Render free disk is ephemeral across redeploy/restart, so
+   set PROFILE_DATA_FILE to a persistent disk path for permanence. */
+const PROFILE_FILE = process.env.PROFILE_DATA_FILE || path.join(__dirname,'profiles.json');
+let profiles={};
+try{profiles=JSON.parse(fs.readFileSync(PROFILE_FILE,'utf8'))||{}}catch(e){profiles={}}
+let profileSaveT=null;
+function saveProfiles(){try{const tmp=PROFILE_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(profiles));fs.renameSync(tmp,PROFILE_FILE)}catch(e){}}
+function normUID(v){const m=String(v||'').trim().toUpperCase().replace(/\s+/g,'').match(/^(?:SB-?)?(\d{8})$/);return m?'SB-'+m[1]:null}
+function secretHash(v){return crypto.createHash('sha256').update(String(v||'')).digest('hex')}
+function publicProfile(p,viewer){return{uid:p.uid,name:p.name,level:p.level,xp:p.xp,coins:p.coins,bottles:p.bottles,shops:p.shops,rich:p.rich,stage:p.stage,pistol:p.pistol,equipped:p.equipped,ammo:p.ammo,missions:p.missions,avatar:p.avatar||'',outfit:p.outfit||'',likes:Object.keys(p.likedBy||{}).length,createdAt:p.createdAt,updatedAt:p.updatedAt}}
+function readJson(req){return new Promise(resolve=>{let b='';req.on('data',c=>{b+=c;if(b.length>131072)req.destroy()});req.on('end',()=>{try{resolve(JSON.parse(b||'{}'))}catch(e){resolve(null)}});req.on('error',()=>resolve(null))})}
+function jsonRes(res,code,obj){res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-cache'});res.end(JSON.stringify(obj))}
+async function profileRoute(req,res,urlObj){
+ const url=urlObj.pathname;
+ if(url==='/profile'&&req.method==='GET'){
+  const uid=normUID(urlObj.searchParams.get('uid'));const viewer=normUID(urlObj.searchParams.get('viewer'));
+  if(!uid)return jsonRes(res,400,{ok:false,error:'bad_uid'});
+  const p=profiles[uid];if(!p)return jsonRes(res,404,{ok:false,error:'profile_not_found'});
+  return jsonRes(res,200,{ok:true,profile:publicProfile(p),likedByViewer:!!(viewer&&p.likedBy&&p.likedBy[viewer])});
+ }
+ if(url==='/profile/register'&&req.method==='POST'){
+  const m=await readJson(req);if(!m)return jsonRes(res,400,{ok:false,error:'bad_json'});
+  const uid=normUID(m.uid);const name=cleanName(m.name);
+  if(!uid||!name||String(m.secret||'').length<24)return jsonRes(res,400,{ok:false,error:'bad_profile'});
+  const hash=secretHash(m.secret);let p=profiles[uid];
+  if(p&&p.secretHash!==hash)return jsonRes(res,403,{ok:false,error:'uid_already_claimed'});
+  if(!p){p={uid,secretHash:hash,likedBy:{},createdAt:Date.now()};profiles[uid]=p}
+  Object.assign(p,{name,level:clampInt(m.level,1,1,999),xp:clampInt(m.xp,0,0,100000000),coins:clampInt(m.coins,0,0,2000000000),bottles:clampInt(m.bottles,0,0,100000000),shops:clampInt(m.shops,0,0,1000),rich:!!m.rich,stage:clampInt(m.stage,0,0,4),pistol:!!m.pistol,equipped:!!m.equipped,ammo:clampInt(m.ammo,0,0,1000000),missions:clampInt(m.missions,0,0,100000),avatar:String(m.avatar||'').startsWith('data:image/')?String(m.avatar).slice(0,60000):'',outfit:String(m.outfit||'').slice(0,60),updatedAt:Date.now()});
+  saveProfiles();return jsonRes(res,200,{ok:true,profile:publicProfile(p)});
+ }
+ if(url==='/profile/like'&&req.method==='POST'){
+  const m=await readJson(req);if(!m)return jsonRes(res,400,{ok:false,error:'bad_json'});
+  const uid=normUID(m.uid),target=normUID(m.target);
+  if(!uid||!target)return jsonRes(res,400,{ok:false,error:'bad_uid'});
+  if(uid===target)return jsonRes(res,400,{ok:false,error:'cannot_like_self'});
+  const me=profiles[uid],p=profiles[target];
+  if(!me||me.secretHash!==secretHash(m.secret))return jsonRes(res,403,{ok:false,error:'not_registered'});
+  if(!p)return jsonRes(res,404,{ok:false,error:'profile_not_found'});
+  if(!p.likedBy)p.likedBy={};
+  const already=!!p.likedBy[uid];
+  if(!already){p.likedBy[uid]=Date.now();p.updatedAt=Date.now();saveProfiles()}
+  return jsonRes(res,200,{ok:true,already,likes:Object.keys(p.likedBy).length,profile:publicProfile(p)});
+ }
+ return false;
+}
+
 const httpServer = http.createServer(async (req, res) => {
-  const url = (req.url || '/').split('?')[0];
+  const urlObj = new URL(req.url || '/', 'http://localhost');
+  const url = urlObj.pathname;
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  if (url.startsWith('/profile')) { const handled = await profileRoute(req, res, urlObj); if (handled !== false) return; }
   if (url === '/sw.js') {
     res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8',
       'Service-Worker-Allowed': '/', 'Cache-Control': 'no-cache' });
@@ -395,6 +449,6 @@ if (require.main === module) {
 
 module.exports = {
   httpServer, wss, shards, serverList, totalOnline,
-  cleanName, cleanChat, cleanOutfit, SHARDS, CAPACITY, VERSION,
+  cleanName, cleanChat, cleanOutfit, SHARDS, CAPACITY, VERSION, normUID, profiles,
   BAKED_GAME, currentGame
 };
